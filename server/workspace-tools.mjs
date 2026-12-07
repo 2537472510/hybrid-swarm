@@ -27,8 +27,57 @@ const BINARY_EXTENSIONS = new Set([
 
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 32 * 1024;
+const MAX_SINGLE_LINE_BYTES = 16 * 1024;
+const MAX_READ_FILE_SIZE_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES = 16 * 1024;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+
+const IMAGE_MIME_TYPES = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+/**
+ * 按 UTF-8 字节长度安全截断字符串，避免切断多字节字符并保证总字节数不超过 maxBytes
+ */
+function truncateUtf8Bytes(str, maxBytes, suffix = "") {
+  const input = String(str ?? "");
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(input, "utf8") <= maxBytes) return input;
+
+  const suffixBuf = Buffer.from(suffix, "utf8");
+  if (suffixBuf.length >= maxBytes) {
+    return truncateUtf8Bytes(suffix, maxBytes, "");
+  }
+
+  const budget = maxBytes - suffixBuf.length;
+  const buf = Buffer.from(input, "utf8");
+  let end = Math.min(buf.length, budget);
+
+  if (end > 0 && end < buf.length) {
+    // 若切点落在 UTF-8 续字节（10xxxxxx）或未完整的多字节序列中间，向前退回至字符起始字节
+    let start = end - 1;
+    while (start > 0 && (buf[start] & 0xc0) === 0x80) {
+      start--;
+    }
+    const lead = buf[start];
+    let expectedLen = 1;
+    if ((lead & 0x80) === 0x00) expectedLen = 1;
+    else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+
+    if (start + expectedLen > end) {
+      end = start;
+    }
+  }
+
+  return buf.subarray(0, end).toString("utf8") + suffix;
+}
 
 /**
  * 校验并解析位于 workdir 内的安全路径，严格拒绝任何越界（含 .. 与符号链接逃逸）
@@ -175,6 +224,13 @@ function readFileTool(workdir, args = {}) {
     throw new Error(`跳过二进制文件: ${relPath}`);
   }
 
+  if (stat.size > MAX_READ_FILE_SIZE_BYTES) {
+    const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
+    throw new Error(
+      `文件过大 (${sizeMb} MB > 20 MB)，为防止内存溢出拒绝读取: ${relPath}。请改用 grep_search 定位局部内容。`
+    );
+  }
+
   const rawBuf = fs.readFileSync(absPath);
   if (isBinaryBuffer(rawBuf)) {
     throw new Error(`文件包含二进制内容，无法按文本读取: ${relPath}`);
@@ -192,18 +248,35 @@ function readFileTool(workdir, args = {}) {
     return `File: ${relPath} (totalLines=${totalLines})\n[提示] 起始行 ${startLine} 超过文件总行数 ${totalLines}`;
   }
 
+  // 为头部说明预留字节预算，确保最终返回字符串总字节数严格不超过 MAX_READ_BYTES
+  const worstCaseHeader = `File: ${relPath} (lines ${startLine}-${endLine} of ${totalLines}) [达到 32KB 上限截断，可传 startLine=${endLine + 1} 继续读取]\n`;
+  const headerReserve = Math.min(MAX_READ_BYTES - 1024, Buffer.byteLength(worstCaseHeader, "utf8") + 32);
+  const maxBodyBytes = Math.max(1024, MAX_READ_BYTES - headerReserve);
+
   const linesOut = [];
   let bytesUsed = 0;
   let actualEnd = startLine - 1;
   let byteTruncated = false;
 
   for (let ln = startLine; ln <= endLine; ln++) {
-    const formatted = `${ln}: ${allLines[ln - 1]}`;
-    const lineBytes = Buffer.byteLength(formatted, "utf8") + 1;
-    if (bytesUsed + lineBytes > MAX_READ_BYTES && linesOut.length > 0) {
+    let formatted = `${ln}: ${allLines[ln - 1]}`;
+    if (Buffer.byteLength(formatted, "utf8") > MAX_SINGLE_LINE_BYTES) {
+      formatted = truncateUtf8Bytes(formatted, MAX_SINGLE_LINE_BYTES, "... [单行超长已截断]");
+    }
+    const sepBytes = linesOut.length > 0 ? 1 : 0;
+    const lineBytes = Buffer.byteLength(formatted, "utf8") + sepBytes;
+
+    if (bytesUsed + lineBytes > maxBodyBytes) {
+      if (linesOut.length === 0) {
+        const capped = truncateUtf8Bytes(formatted, maxBodyBytes, "... [单行超长已截断]");
+        linesOut.push(capped);
+        bytesUsed += Buffer.byteLength(capped, "utf8");
+        actualEnd = ln;
+      }
       byteTruncated = true;
       break;
     }
+
     linesOut.push(formatted);
     bytesUsed += lineBytes;
     actualEnd = ln;
@@ -216,7 +289,64 @@ function readFileTool(workdir, args = {}) {
       ? ` [可传 startLine=${actualEnd + 1} 继续读取]`
       : "";
 
-  return `File: ${relPath} (lines ${startLine}-${actualEnd} of ${totalLines})${note}\n${linesOut.join("\n")}`;
+  const result = `File: ${relPath} (lines ${startLine}-${actualEnd} of ${totalLines})${note}\n${linesOut.join("\n")}`;
+  if (Buffer.byteLength(result, "utf8") > MAX_READ_BYTES) {
+    return truncateUtf8Bytes(result, MAX_READ_BYTES, "\n... [达到 32KB 上限已截断]");
+  }
+  return result;
+}
+
+/**
+ * 沙箱化加载工作区内的图片文件，供 read_image 工具与 start_relay_worker(images) 共用
+ */
+export function loadWorkspaceImage(workdir, imgPath) {
+  if (!imgPath || typeof imgPath !== "string" || !imgPath.trim()) {
+    throw new Error("图片路径不能为空");
+  }
+  const { absPath, relPath } = resolveSafePath(workdir, imgPath.trim());
+  if (!fs.existsSync(absPath)) {
+    throw new Error(`图片文件不存在: ${relPath}`);
+  }
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    throw new Error(`目标不是文件: ${relPath}`);
+  }
+
+  const ext = path.extname(absPath).toLowerCase();
+  const mimeType = IMAGE_MIME_TYPES[ext];
+  if (!mimeType) {
+    throw new Error(
+      `不支持的图片格式 (${ext || "无扩展名"}): ${relPath}。仅支持 .png、.jpg、.jpeg、.webp、.gif`
+    );
+  }
+
+  if (stat.size > MAX_IMAGE_FILE_SIZE_BYTES) {
+    const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
+    throw new Error(`图片文件过大 (${sizeMb} MB > 10 MB): ${relPath}`);
+  }
+
+  const buf = fs.readFileSync(absPath);
+  const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
+  return {
+    relPath,
+    mimeType,
+    bytes: buf.length,
+    dataUrl,
+  };
+}
+
+function readImageTool(workdir, args = {}) {
+  if (!args.path) throw new Error("read_image 需要提供 path 参数");
+  const img = loadWorkspaceImage(workdir, args.path);
+  const kb = (img.bytes / 1024).toFixed(1);
+  return {
+    __isImageResult: true,
+    relPath: img.relPath,
+    mimeType: img.mimeType,
+    bytes: img.bytes,
+    dataUrl: img.dataUrl,
+    text: `已加载图片 ${img.relPath} (${kb} KB, ${img.mimeType})，请查看紧随其后的图片内容。`,
+  };
 }
 
 function grepSearchTool(workdir, args = {}) {
@@ -554,6 +684,21 @@ const READ_ONLY_TOOL_SCHEMAS = [
   },
 ];
 
+const READ_IMAGE_TOOL_SCHEMA = {
+  type: "function",
+  function: {
+    name: "read_image",
+    description: "读取工作目录内的图片文件（支持 .png/.jpg/.jpeg/.webp/.gif，上限 10MB），用于查看截图、设计稿、UI 渲染图或图表内容。",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "图片文件路径（相对于工作目录）" },
+      },
+      required: ["path"],
+    },
+  },
+};
+
 const WRITE_TOOL_SCHEMAS = [
   {
     type: "function",
@@ -606,14 +751,26 @@ const WRITE_TOOL_SCHEMAS = [
 
 const WRITE_ONLY_NAMES = new Set(["write_file", "edit_file", "run_command"]);
 
-export function getOpenAiToolSchemas(mode) {
+export function getOpenAiToolSchemas(mode, options = {}) {
+  const supportsVision = options?.supportsVision !== false;
+  const readSchemas = supportsVision
+    ? [...READ_ONLY_TOOL_SCHEMAS, READ_IMAGE_TOOL_SCHEMA]
+    : [...READ_ONLY_TOOL_SCHEMAS];
   if (mode === "workspace-write") {
-    return [...READ_ONLY_TOOL_SCHEMAS, ...WRITE_TOOL_SCHEMAS];
+    return [...readSchemas, ...WRITE_TOOL_SCHEMAS];
   }
-  return [...READ_ONLY_TOOL_SCHEMAS];
+  return readSchemas;
 }
 
-export async function executeWorkspaceTool({ mode, workdir, toolName, args, signal, modifiedFiles }) {
+export async function executeWorkspaceTool({
+  mode,
+  workdir,
+  toolName,
+  args,
+  signal,
+  modifiedFiles,
+  supportsVision = true,
+}) {
   if (WRITE_ONLY_NAMES.has(toolName) && mode !== "workspace-write") {
     throw new Error(`权限拒绝: 当前 worker 处于 read-only 模式，禁止调用 ${toolName}`);
   }
@@ -623,6 +780,11 @@ export async function executeWorkspaceTool({ mode, workdir, toolName, args, sign
       return listDirTool(workdir, args);
     case "read_file":
       return readFileTool(workdir, args);
+    case "read_image":
+      if (supportsVision === false) {
+        throw new Error("当前中转站已禁用多模态视觉支持 (supportsVision=false)，无法调用 read_image");
+      }
+      return readImageTool(workdir, args);
     case "grep_search":
       return grepSearchTool(workdir, args);
     case "write_file":

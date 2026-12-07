@@ -88,6 +88,8 @@ const TRACE_TYPE_META = {
   tool_call: { label: '工具调用', cls: 'pill-warning' },
   tool_result: { label: '工具结果', cls: 'pill-success' },
   assistant: { label: '回复', cls: 'pill-info' },
+  compaction: { label: '自动压缩', cls: 'pill-info' },
+  retry: { label: '重试', cls: 'pill-warning' },
   error: { label: '错误', cls: 'pill-danger' },
 };
 
@@ -155,6 +157,10 @@ function createEmptyProviderForm() {
     apiKey: '',
     clearApiKey: false,
     supportsReasoning: true,
+    contextWindow: 800000,
+    maxTokens: 16384,
+    supportsVision: true,
+    maxRequestImages: 16,
     hasStoredKey: false,
   };
 }
@@ -201,6 +207,19 @@ function formatTimeShort(ts) {
 function formatNumber(n) {
   if (typeof n !== 'number' || !Number.isFinite(n)) return '0';
   return n.toLocaleString('en-US');
+}
+
+function formatCompactTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1000000) {
+    const val = Math.round((n / 1000000) * 10) / 10;
+    return `${val}M`;
+  }
+  if (n >= 1000) {
+    const val = Math.round((n / 1000) * 10) / 10;
+    return `${val}K`;
+  }
+  return String(Math.round(n));
 }
 
 // ---------- AGY Base Model + Effort Helpers ----------
@@ -585,7 +604,7 @@ setInterval(() => {
 }, 1000);
 
 // MCP App instance — handlers MUST be registered BEFORE app.connect()
-const app = new App({ name: 'Hybrid Swarm 控制台', version: '0.1.0' }, {});
+const app = new App({ name: 'Hybrid Swarm 控制台', version: '0.2.0' }, {});
 
 app.ontoolinput = () => {
   if (!hasReceivedState) {
@@ -702,8 +721,8 @@ async function submitProviderForm() {
   const displayName = f.displayName.trim();
   const baseURL = f.baseURL.trim();
 
-  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) {
-    showToast('中转站 ID 仅支持字母、数字、下划线和短横线', 'error');
+  if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+    showToast('中转站 ID 仅支持字母、数字、点、下划线和短横线', 'error');
     return;
   }
   if (!displayName) {
@@ -725,6 +744,12 @@ async function submitProviderForm() {
     uniqueModels.unshift(defaultModel);
   }
 
+  const defaultMaxTokens = 16384;
+  const contextWindow = clampInt(f.contextWindow, 4096, 4000000, 800000);
+  const maxTokens = clampInt(f.maxTokens, 256, 256000, defaultMaxTokens);
+  const supportsVision = Boolean(f.supportsVision);
+  const maxRequestImages = clampInt(f.maxRequestImages, 1, 64, 16);
+
   const args = {
     id,
     displayName,
@@ -733,6 +758,10 @@ async function submitProviderForm() {
     defaultModel,
     apiKeyEnv: f.apiKeyEnv.trim(),
     supportsReasoning: Boolean(f.supportsReasoning),
+    contextWindow,
+    maxTokens,
+    supportsVision,
+    maxRequestImages,
   };
 
   if (f.apiKey.trim()) {
@@ -1439,6 +1468,12 @@ function renderProviderCard(p, isActive) {
   const testRes = ui.testResults[p.id];
   const isConfirmDelete = ui.confirmDeleteProviderId === p.id;
   const pingChat = Boolean(ui.testPingChat[p.id]);
+  const ctxWindow = typeof p.contextWindow === 'number' && p.contextWindow > 0 ? p.contextWindow : 800000;
+  const maxOut = typeof p.maxTokens === 'number' && p.maxTokens > 0
+    ? p.maxTokens
+    : 16384;
+  const supportsVision = p.supportsVision !== false;
+  const maxReqImages = typeof p.maxRequestImages === 'number' && p.maxRequestImages > 0 ? p.maxRequestImages : 16;
 
   return `
     <article class="provider-card ${isActive ? 'active-provider' : ''}">
@@ -1449,6 +1484,9 @@ function renderProviderCard(p, isActive) {
             <span class="pill pill-subtle pill-mono">${escapeHtml(p.id)}</span>
             ${isActive ? '<span class="pill pill-info">当前底层</span>' : ''}
             ${renderKeyStatusBadge(p)}
+            <span class="pill pill-subtle pill-num" title="最大上下文窗口：${formatNumber(ctxWindow)} tokens">${escapeHtml(formatCompactTokens(ctxWindow))} 上下文</span>
+            <span class="pill pill-subtle pill-num" title="单次回复最大输出：${formatNumber(maxOut)} tokens">${escapeHtml(formatCompactTokens(maxOut))} 输出</span>
+            ${supportsVision ? `<span class="pill pill-subtle" title="支持多模态看图（单次最多 ${escapeHtml(maxReqImages)} 张）">多模态</span>` : ''}
           </div>
           <div class="provider-url">${escapeHtml(p.baseURL)}</div>
           <div class="provider-meta">
@@ -1552,7 +1590,7 @@ function renderProviderForm() {
             class="input input-mono"
             data-pform="id"
             value="${escapeHtml(f.id)}"
-            placeholder="例如 custom-relay / openrouter / deepseek"
+            placeholder="例如 custom-relay / openrouter / relay-cn"
             ${isEdit ? 'readonly disabled' : ''}
             required
           />
@@ -1639,18 +1677,80 @@ function renderProviderForm() {
             </button>
           </div>
         </div>
+
+        <label class="field">
+          <span class="field-label">最大上下文 (tokens)</span>
+          <input
+            type="number"
+            min="4096"
+            max="4000000"
+            step="1024"
+            class="input input-mono"
+            data-pform="contextWindow"
+            value="${escapeHtml(f.contextWindow)}"
+            placeholder="800000"
+          />
+          <span class="field-hint">默认 800K；达到 80% 时自动触发上下文压缩</span>
+        </label>
+
+        <label class="field">
+          <span class="field-label">最大输出 (tokens)</span>
+          <input
+            type="number"
+            min="256"
+            max="256000"
+            step="256"
+            class="input input-mono"
+            data-pform="maxTokens"
+            value="${escapeHtml(f.maxTokens)}"
+            placeholder="64000"
+          />
+          <span class="field-hint">单次回复最大输出 tokens</span>
+        </label>
       </div>
 
-      <label class="switch-row" style="border-bottom:none;padding:4px 2px;">
-        <div class="switch-copy">
-          <span class="switch-title">支持 reasoning_effort 参数</span>
-          <span class="switch-sub">开启后，当思考深度设为低/高/极高时会自动随请求发送 reasoning_effort</span>
+      <div class="provider-form-switches">
+        <label class="switch-row">
+          <div class="switch-copy">
+            <span class="switch-title">支持 reasoning_effort 参数</span>
+            <span class="switch-sub">开启后，当思考深度设为低/高/极高时会自动随请求发送 reasoning_effort</span>
+          </div>
+          <span class="switch">
+            <input type="checkbox" data-pform="supportsReasoning" ${f.supportsReasoning ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+
+        <div class="vision-switch-group">
+          <label class="switch-row">
+            <div class="switch-copy">
+              <span class="switch-title">支持多模态看图</span>
+              <span class="switch-sub">默认开启；允许底层工人调用 read_image 或直接传入图片分析</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" data-pform="supportsVision" ${f.supportsVision ? 'checked' : ''} />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+          ${f.supportsVision ? `
+            <label class="vision-sub-row">
+              <div class="vision-sub-copy">
+                <span class="vision-sub-label">单次最大图片数</span>
+                <span class="field-hint">单次请求允许附带的图片上限（1–64），默认 16</span>
+              </div>
+              <input
+                type="number"
+                min="1"
+                max="64"
+                class="input input-mono input-compact"
+                data-pform="maxRequestImages"
+                value="${escapeHtml(f.maxRequestImages)}"
+                placeholder="16"
+              />
+            </label>
+          ` : ''}
         </div>
-        <span class="switch">
-          <input type="checkbox" data-pform="supportsReasoning" ${f.supportsReasoning ? 'checked' : ''} />
-          <span class="switch-track"></span>
-        </span>
-      </label>
+      </div>
 
       <div class="launch-drawer-actions">
         <button type="button" class="btn btn-sm" data-action="close-provider-form">取消</button>
@@ -1741,6 +1841,16 @@ function renderWorkerCard(w) {
   const elapsedText = formatDuration(computeElapsedMs(w));
   const stepsText = w.maxSteps ? `${w.steps ?? 0}/${w.maxSteps} 步` : `${w.steps ?? 0} 步`;
 
+  const hasContextMetric = typeof w.contextWindow === 'number' && w.contextWindow > 0
+    && typeof w.lastPromptTokens === 'number' && w.lastPromptTokens > 0;
+  const contextPct = hasContextMetric
+    ? (typeof w.contextUsagePct === 'number' && Number.isFinite(w.contextUsagePct)
+      ? w.contextUsagePct
+      : Math.min(100, Math.round((w.lastPromptTokens / w.contextWindow) * 1000) / 10))
+    : 0;
+  const isContextHigh = contextPct >= 70;
+  const compactions = typeof w.compactions === 'number' && w.compactions > 0 ? Math.round(w.compactions) : 0;
+
   return `
     <article class="worker-card status-${escapeHtml(w.status || 'unknown')}">
       <div class="worker-header">
@@ -1774,6 +1884,17 @@ function renderWorkerCard(w) {
         <span class="meta-item" title="Prompt: ${formatNumber(usage.promptTokens)} / Completion: ${formatNumber(usage.completionTokens)}">
           Tokens: <strong>${formatNumber(totalTokens)}</strong>
         </span>
+        ${hasContextMetric ? `
+          <span
+            class="meta-item meta-context ${isContextHigh ? 'meta-context-warn' : ''}"
+            title="最近一次请求上下文占用：${formatNumber(w.lastPromptTokens)} / ${formatNumber(w.contextWindow)} tokens"
+          >
+            上下文 <strong class="mono">${escapeHtml(formatCompactTokens(w.lastPromptTokens))} / ${escapeHtml(formatCompactTokens(w.contextWindow))} (${escapeHtml(contextPct.toFixed(1))}%)</strong>
+          </span>
+        ` : ''}
+        ${compactions > 0 ? `
+          <span class="pill pill-info pill-num" title="已自动触发 ${compactions} 次上下文压缩">压缩 ×${compactions}</span>
+        ` : ''}
         <span class="meta-item">修改文件: <strong>${modifiedFiles.length}</strong></span>
         ${w.sessionId ? `
           <button
@@ -1919,8 +2040,10 @@ function renderTraceItem(item, idx) {
   const timeText = formatTimeShort(item.ts);
   const hasDetail = item.detail !== undefined && item.detail !== null && String(item.detail).trim() !== '';
 
+  const typeClass = item.type ? ` trace-type-${escapeHtml(item.type)}` : '';
+
   return `
-    <div class="trace-item">
+    <div class="trace-item${typeClass}">
       <div class="trace-head">
         <span class="trace-step">${escapeHtml(stepLabel)}</span>
         <span class="pill ${meta.cls}">${escapeHtml(meta.label)}</span>
@@ -2112,6 +2235,12 @@ function bindEvents() {
           apiKey: '',
           clearApiKey: false,
           supportsReasoning: p.supportsReasoning !== false,
+          contextWindow: typeof p.contextWindow === 'number' && p.contextWindow > 0 ? p.contextWindow : 800000,
+          maxTokens: typeof p.maxTokens === 'number' && p.maxTokens > 0
+            ? p.maxTokens
+            : 16384,
+          supportsVision: p.supportsVision !== false,
+          maxRequestImages: typeof p.maxRequestImages === 'number' && p.maxRequestImages > 0 ? p.maxRequestImages : 16,
           hasStoredKey: p.keySource === 'stored',
         };
         ui.showApiKeyText = false;
@@ -2242,6 +2371,9 @@ function bindEvents() {
     const pformKey = el.getAttribute('data-pform');
     if (pformKey) {
       ui.providerForm[pformKey] = el.type === 'checkbox' ? el.checked : el.value;
+      if (pformKey === 'supportsVision') {
+        render();
+      }
       return;
     }
 

@@ -11,7 +11,8 @@ description: >-
 ## 0. 原生 Swarm 完整兼容授权
 
 - 当用户调用 `/hybrid-swarm` 或明确要求三层混合编排时，**你有权且应当**直接调用原生 `swarm` 工具（`status`、`models`、`add`、`model`、`kill`、`title`、`channel`）以及 `post_message`、`read_board`、`swarm_wait`。
-- 只要本次任务需要启动或协调原生蜂群，**必须先加载并严格遵循** Antigravity 内置原生蜂群技能（`~/.gemini/antigravity/builtin/skills/native_swarm/SKILL.md`）的全部规则（包含看板汇报、`open_board` 链接输出、`[done]` 标记、以及按需配合 `swarm_pane` / `swarm_monitor` 等技能）。
+- 只要本次任务需要启动或协调原生蜂群，**必须先加载并严格遵循** `~/.gemini/antigravity/builtin/skills/native_swarm/SKILL.md` 的全部规则（包含看板汇报、`open_board` 链接输出、`[done]` 标记、以及按需配合 `swarm_pane` / `swarm_monitor` 等技能）。
+- **`monitor` 模型强制降配铁律**：启用原生 Swarm 的 `monitor`（`swarm_monitor`）时，**必须显式传入低成本模型**（统一使用 `gemini-4-hydrogen-low`，备选 `gemini-4-hydrogen-medium`），**严禁省略 `model` 参数**以免继承顶层 `Neon High` 挂机空耗配额；如用户不需要监控，可省略或关掉 `monitor`。
 
 ## 1. 第一步：读取实时三层配置
 
@@ -26,7 +27,7 @@ description: >-
 ### 顶层（Top Tier）：架构规划、关键审阅与最终签收
 - 目标模型：`config.topTier.model`（默认 `gemini-4-neon-high`）。
 - 若当前已处于活跃的原生 swarm 且你的当前模型与 `config.topTier.model` 不一致，向用户说明情况，并在合适时通过 `swarm{action:"model"}` 进行切换。
-- **严禁浪费顶层 Token** 去批量读取大量文件或做重复性机械修改；顶层只负责方案设计、关键源码精读、任务派发与最终签收。
+- **严禁浪费顶层 Token** 去批量读取大量文件、做重复性机械修改或直接吞多张高清大图；顶层只负责方案设计、关键源码精读、任务派发与最终签收。
 
 ### 中层（Middle Tier）：疑难核心模块与 Diff 验收
 - 由 `config.midTier.enabledMode` 控制：
@@ -37,8 +38,11 @@ description: >-
 
 ### 底层（Bottom Tier）：批量探索、坐标映射、常规实现与测试
 - 通过插件 MCP 中继工具派发：`start_relay_worker`、`wait_workers`、`get_worker_status`、`stop_worker`。
-- 默认使用 `config.bottomTier`（默认 provider：`custom-relay`，默认模型：`deepseek-chat`，默认思考深度：`high`；用户在面板修改后以最新保存配置为准）。
+- 默认使用 `config.bottomTier`（默认示例 provider：`custom-relay`，默认模型：`deepseek-chat`，默认思考深度：`high`）。
 - 可针对单个子任务在 `start_relay_worker` 中按需覆盖思考深度：`off`、`low`、`high`、`max`。
+- **多模态视觉任务路由规则**：
+  - 收录的底层中转站模型默认开启多模态（`supportsVision: true`，默认上下文 `800K`）；
+  - 批量查看截图、拼图、UI 走查等耗 Token 的视觉任务，**优先派发给底层工人**（通过 `start_relay_worker` 的 `images` 参数传入图片路径，或让其自主调用只读工具 `read_image`），再由中层按需复核，避免顶层直接吞多张高清大图。
 
 ## 3. Phase 1 防幻觉铁律（CRITICAL）
 
@@ -66,3 +70,17 @@ description: >-
 - 如果 `start_relay_worker` 返回 `MISSING_API_KEY`（或提示未配置中转站密钥）：
   1. **立即调用 `open_dashboard`**，引导用户在插件的可视化安全面板中输入并保存 API Key。
   2. **严禁**要求用户在聊天框中直接粘贴 API Key。
+
+## 6. 底层故障阶梯降级铁律（CRITICAL）
+
+当底层中转站 Worker 发生 `502` / 超时 / 连续异常 / 无法完成任务时，**必须**按以下阶梯降级处理：
+
+1. **断点 / 降思考重试**：若因网络瞬断中途失败，可先用其保留的断点 `sessionId`（v0.2.0 失败时也会保存断点会话）或降低 `reasoningEffort`（如 `high` -> `low`）重试一次；
+2. **中层接管补跑**：若底层依然不可用，**必须阶梯降级由中层原生 Swarm Worker（`config.midTier.model`，默认 `gemini-4-hydrogen-high` 或轻量场景 `gemini-4-hydrogen-medium`）接管补跑**；
+3. **严禁顶层亲自下场**：**严禁顶层（`config.topTier.model`，如 Neon High）因为底层失败就亲自下场批量读文件、做重复修改或直接吞多张高清大图**！
+
+## 7. v0.2.0 引擎可靠性与上下文保护说明
+
+- **双层上下文防爆**：v0.2.0 引擎已内置双层上下文保护——早期工具输出与旧图会进行零成本折叠，当上下文触及 `80%` `contextWindow`（默认 `800K`）时自动触发 LLM 压缩，防止长任务爆窗。
+- **推理链与流式稳定性**：支持 `reasoning_content` 多轮原样回传，并采用 SSE 流式传输以防止 30s 请求超时。
+- **失败断点续跑**：即使底层 Worker 运行中途失败，系统也会保留断点 `sessionId`，可直接用于后续 `start_relay_worker` 续跑或排障。

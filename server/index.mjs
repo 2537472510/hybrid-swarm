@@ -162,7 +162,11 @@ function summarizeStateForModel(state) {
     `- 顶层（规划与总控）: ${config.topTier.model} (${config.topTier.label})`,
     `- 中层（攻坚与验收）: ${config.midTier.model} [${config.midTier.enabledMode}]`,
     `- 底层（探路与实操）: provider=${config.bottomTier.providerId}, model=${config.bottomTier.model}, reasoning=${config.bottomTier.reasoningEffort}, defaultMode=${config.bottomTier.defaultMode}, maxConcurrency=${config.bottomTier.maxConcurrency}, maxSteps=${config.bottomTier.maxSteps}`,
-    `- 底层密钥状态: ${activeProvider ? `${activeProvider.hasApiKey ? "已就绪" : "未配置"} (${activeProvider.keySource})` : "中转站不存在"}`,
+    `- 底层中转站能力: ${
+      activeProvider
+        ? `contextWindow=${activeProvider.contextWindow}, maxTokens=${activeProvider.maxTokens}, supportsVision=${activeProvider.supportsVision}, maxRequestImages=${activeProvider.maxRequestImages}, key=${activeProvider.hasApiKey ? "已就绪" : "未配置"}(${activeProvider.keySource})`
+        : "中转站不存在"
+    }`,
     `- 策略: phase1CoordMapOnly=${config.strategies.phase1CoordMapOnly}, autoWorktreeOnWrite=${config.strategies.autoWorktreeOnWrite}, skipMidTierForSmallTasks=${config.strategies.skipMidTierForSmallTasks}`,
     `- 底层工人状态: 运行中 ${runningCount} / 已完成 ${doneCount} / 总计 ${workers.length}`,
   ].join("\n");
@@ -187,7 +191,7 @@ async function main() {
   const server = new McpServer(
     {
       name: "hybrid-swarm-relay",
-      version: "0.1.0",
+      version: "0.2.0",
     },
     {
       capabilities: {
@@ -286,7 +290,7 @@ async function main() {
     {
       title: "启动底层中转工人",
       description:
-        "使用配置的 OpenAI 兼容中转站启动一个内置多轮工具调用 Coding Agent 工人（支持 read-only 只读探路或 workspace-write 改码，支持自定义 reasoningEffort 与 sessionId 续聊返工）。",
+        "使用配置的 OpenAI 兼容中转站启动一个内置多轮工具调用 Coding Agent 工人（支持 read-only 只读探路或 workspace-write 改码，默认支持多模态 read_image 与初始 images 传图，支持自定义 reasoningEffort 与 sessionId 断点续聊返工）。",
       inputSchema: {
         name: z.string().min(1).describe("工人角色名称，例如 repo-mapper、impl-auth"),
         task: z.string().min(1).describe("下发给底层工人的具体任务指令"),
@@ -297,6 +301,11 @@ async function main() {
         reasoningEffort: z.enum(["off", "low", "high", "max"]).optional().describe("思考深度：off/low/high/max"),
         sessionId: z.string().optional().describe("复用先前会话 ID 以保留上下文并续聊返工"),
         maxSteps: z.number().int().min(1).max(60).optional().describe("最大工具调用轮数（1-60）"),
+        images: z
+          .array(z.string())
+          .max(16)
+          .optional()
+          .describe("可选，初始任务附带的工作区图片路径列表（最多 16 张，需中转站启用 supportsVision）"),
         wait: z.boolean().optional().describe("是否同步等待该工人执行完成后再返回，默认 false"),
       },
     },
@@ -419,7 +428,7 @@ async function main() {
         const formatted = store.formatWorker(worker, { includeTrace: false });
         return {
           content: [{ type: "text", text: `已发送中止信号给工人 "${formatted.name}" (${formatted.id})。` }],
-          structuredContent: { ok: true, worker: formatted },
+          structuredContent: ensureWithinSizeBudget({ ok: true, worker: formatted }),
         };
       } catch (err) {
         return makeToolError(err.message);
@@ -483,8 +492,16 @@ async function main() {
     "app_upsert_provider",
     {
       title: "新增或更新中转站",
-      description: "App-Only：新增或更新 OpenAI 兼容中转站，并安全写入本机 secrets.json（绝不返回明文密钥）。",
-      inputSchema: z.object({}).passthrough(),
+      description:
+        "App-Only：新增或更新 OpenAI 兼容中转站（含 contextWindow、maxTokens、supportsVision、maxRequestImages），并安全写入本机 secrets.json（绝不返回明文密钥）。",
+      inputSchema: z
+        .object({
+          contextWindow: z.union([z.number(), z.string(), z.null()]).optional(),
+          maxTokens: z.union([z.number(), z.string(), z.null()]).optional(),
+          supportsVision: z.boolean().optional(),
+          maxRequestImages: z.union([z.number(), z.string(), z.null()]).optional(),
+        })
+        .passthrough(),
       _meta: APP_ONLY_META,
     },
     async (args) => {

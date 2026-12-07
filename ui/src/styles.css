@@ -277,6 +277,10 @@ button, input, select, textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.pill-num {
+  font-variant-numeric: tabular-nums;
+}
+
 .pill-info {
   background: var(--hs-bg-info);
   border-color: var(--hs-border-info);
@@ -1086,6 +1090,60 @@ button, input, select, textarea {
   font-weight: 650;
 }
 
+.provider-form-switches {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--hs-border-secondary);
+  padding-top: 4px;
+}
+
+.provider-form-switches .switch-row {
+  padding: 10px 2px;
+}
+
+.vision-switch-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.vision-switch-group .switch-row {
+  border-bottom: none;
+  padding-bottom: 6px;
+}
+
+.vision-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  margin-top: 2px;
+  border-radius: var(--hs-radius-sm);
+  background: var(--hs-bg-primary);
+  border: 1px solid var(--hs-border-secondary);
+}
+
+.vision-sub-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vision-sub-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--hs-text-secondary);
+}
+
+.input-compact {
+  width: 84px;
+  height: 30px;
+  padding: 0 9px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
 .checkbox-inline {
   display: inline-flex;
   align-items: center;
@@ -1207,6 +1265,16 @@ button, input, select, textarea {
 .meta-item-mono {
   font-family: var(--hs-font-mono);
   font-size: 11px;
+}
+
+.meta-context strong {
+  font-weight: 600;
+  color: var(--hs-text-primary);
+}
+
+.meta-context-warn,
+.meta-context-warn strong {
+  color: var(--hs-text-warning);
 }
 
 .workdir-text {
@@ -1379,6 +1447,16 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.trace-item.trace-type-compaction {
+  border-color: var(--hs-border-info);
+  background: color-mix(in srgb, var(--hs-bg-info) 45%, var(--hs-bg-primary));
+}
+
+.trace-item.trace-type-retry {
+  border-color: var(--hs-border-warning);
+  background: color-mix(in srgb, var(--hs-bg-warning) 45%, var(--hs-bg-primary));
 }
 
 .trace-head {

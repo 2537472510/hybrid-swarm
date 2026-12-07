@@ -72,12 +72,17 @@ export function createDefaultConfig() {
         defaultModel: "deepseek-chat",
         models: ["deepseek-chat", "deepseek-reasoner"],
         supportsReasoning: true,
+        contextWindow: 800000,
+        maxTokens: 16384,
+        supportsVision: true,
+        maxRequestImages: 16,
       },
     ],
   };
 }
 
 function clampInt(val, min, max, fallback) {
+  if (val === undefined || val === null || val === "") return fallback;
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
@@ -108,7 +113,7 @@ function normalizeModelsList(rawModels, defaultModel) {
   return unique;
 }
 
-function normalizeProvider(raw) {
+function normalizeProvider(raw, existing = null) {
   const id = String(raw?.id ?? "").trim();
   if (!id) throw new Error("Provider id 不能为空");
   if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
@@ -132,7 +137,44 @@ function normalizeProvider(raw) {
   const models = normalizeModelsList(raw?.models, rawDefault);
   const defaultModel = rawDefault || models[0] || "";
   const apiKeyEnv = String(raw?.apiKeyEnv ?? "").trim();
-  const supportsReasoning = raw?.supportsReasoning !== false;
+  const supportsReasoning =
+    raw?.supportsReasoning !== undefined
+      ? raw.supportsReasoning !== false
+      : existing
+        ? existing.supportsReasoning !== false
+        : true;
+
+  const defaultMaxTokens = 16384;
+  const contextWindow = clampInt(
+    raw?.contextWindow !== undefined && raw?.contextWindow !== null && raw?.contextWindow !== ""
+      ? raw.contextWindow
+      : existing?.contextWindow,
+    4096,
+    4000000,
+    800000
+  );
+  const maxTokens = clampInt(
+    raw?.maxTokens !== undefined && raw?.maxTokens !== null && raw?.maxTokens !== ""
+      ? raw.maxTokens
+      : existing?.maxTokens,
+    256,
+    256000,
+    defaultMaxTokens
+  );
+  const supportsVision =
+    raw?.supportsVision !== undefined
+      ? raw.supportsVision !== false
+      : existing
+        ? existing.supportsVision !== false
+        : true;
+  const maxRequestImages = clampInt(
+    raw?.maxRequestImages !== undefined && raw?.maxRequestImages !== null && raw?.maxRequestImages !== ""
+      ? raw.maxRequestImages
+      : existing?.maxRequestImages,
+    1,
+    64,
+    16
+  );
 
   return {
     id,
@@ -142,6 +184,10 @@ function normalizeProvider(raw) {
     defaultModel,
     models,
     supportsReasoning,
+    contextWindow,
+    maxTokens,
+    supportsVision,
+    maxRequestImages,
   };
 }
 
@@ -363,6 +409,7 @@ export class HybridSwarmStore {
   getSanitizedProviders() {
     return this.config.providers.map((p) => {
       const { hasApiKey, keySource } = this.getKeyStatus(p);
+      const defaultMaxTokens = 16384;
       return {
         id: p.id,
         displayName: p.displayName,
@@ -371,6 +418,10 @@ export class HybridSwarmStore {
         models: [...p.models],
         apiKeyEnv: p.apiKeyEnv || "",
         supportsReasoning: p.supportsReasoning !== false,
+        contextWindow: clampInt(p.contextWindow, 4096, 4000000, 800000),
+        maxTokens: clampInt(p.maxTokens, 256, 256000, defaultMaxTokens),
+        supportsVision: p.supportsVision !== false,
+        maxRequestImages: clampInt(p.maxRequestImages, 1, 64, 16),
         hasApiKey,
         keySource,
       };
@@ -451,7 +502,8 @@ export class HybridSwarmStore {
       ? { ...input.provider, apiKey: input.apiKey ?? input.provider.apiKey, clearApiKey: input.clearApiKey ?? input.provider.clearApiKey }
       : input || {};
 
-    const normalized = normalizeProvider(raw);
+    const existing = this.getProviderById(String(raw?.id ?? "").trim());
+    const normalized = normalizeProvider(raw, existing);
     const idx = this.config.providers.findIndex((p) => p.id === normalized.id);
     if (idx >= 0) {
       this.config.providers[idx] = normalized;
@@ -536,6 +588,23 @@ export class HybridSwarmStore {
         ? Math.max(0, now - startedMs)
         : (typeof w.elapsedMs === "number" ? w.elapsedMs : 0);
 
+    const provider = this.getProviderById(w.providerId);
+    const contextWindow = clampInt(w.contextWindow, 4096, 4000000, provider?.contextWindow || 800000);
+    const lastPromptTokens =
+      typeof w.lastPromptTokens === "number" && Number.isFinite(w.lastPromptTokens)
+        ? Math.max(0, Math.round(w.lastPromptTokens))
+        : 0;
+    const contextUsagePct =
+      typeof w.contextUsagePct === "number" && Number.isFinite(w.contextUsagePct)
+        ? Math.min(100, Math.max(0, Math.round(w.contextUsagePct * 10) / 10))
+        : lastPromptTokens > 0
+          ? Math.min(100, Math.round((lastPromptTokens / contextWindow) * 1000) / 10)
+          : 0;
+    const compactions =
+      typeof w.compactions === "number" && Number.isFinite(w.compactions)
+        ? Math.max(0, Math.round(w.compactions))
+        : 0;
+
     const out = {
       id: w.id,
       name: w.name,
@@ -552,6 +621,10 @@ export class HybridSwarmStore {
       elapsedMs,
       steps: w.steps || 0,
       maxSteps: w.maxSteps || 20,
+      contextWindow,
+      lastPromptTokens,
+      contextUsagePct,
+      compactions,
       usage: {
         promptTokens: w.usage?.promptTokens || 0,
         completionTokens: w.usage?.completionTokens || 0,
